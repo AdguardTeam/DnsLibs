@@ -148,6 +148,17 @@ if("${TARGET_OS}" STREQUAL "macos")
     add_dependencies(tests test_AGDnsStamp)
     add_test(AGDnsStampTest test_AGDnsStamp)
 
+    add_executable(test_AGDnsProxyBindExecutor EXCLUDE_FROM_ALL test_AGDnsProxyBindExecutor.mm)
+    target_compile_options(test_AGDnsProxyBindExecutor PRIVATE "-fobjc-arc")
+    target_compile_options(test_AGDnsProxyBindExecutor PRIVATE -F${CMAKE_CURRENT_BINARY_DIR})
+    target_link_libraries(test_AGDnsProxyBindExecutor
+            "-F${CMAKE_CURRENT_BINARY_DIR}"
+            "-Wl,-rpath,${CMAKE_CURRENT_BINARY_DIR}"
+            "-framework AGDnsProxy -framework Foundation")
+    add_dependencies(test_AGDnsProxyBindExecutor AGDnsProxy)
+    add_dependencies(tests test_AGDnsProxyBindExecutor)
+    add_test(AGDnsProxyBindExecutorTest test_AGDnsProxyBindExecutor)
+
     add_executable(test_BindHelper EXCLUDE_FROM_ALL test_BindHelper.mm)
     target_compile_options(test_BindHelper PRIVATE "-fobjc-arc")
     target_compile_options(test_BindHelper PRIVATE -F${CMAKE_CURRENT_BINARY_DIR})

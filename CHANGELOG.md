@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added the `AGDnsProxyConfig.bindExecutor` property and the `AGDnsBindExecutor` protocol. An application can inject
+  an executor that binds listeners to ports below 1024 on macOS. Without an executor, the proxy still runs the
+  executable from `helperPath` with the `--bind` arguments. (AG-62989)
+
 ### Changed
 
 - Updated NLC to 8.2.2.
