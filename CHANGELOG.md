@@ -8,13 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Added the `AGDnsProxyConfig.bindExecutor` property and the `AGDnsBindExecutor` protocol. An application can inject
-  an executor that binds listeners to ports below 1024 on macOS. Without an executor, the proxy still runs the
-  executable from `helperPath` with the `--bind` arguments. (AG-62989)
-
 ### Changed
-
-- Updated NLC to 8.2.2.
 
 ### Deprecated
 
@@ -23,6 +17,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 ### Security
+
+## [2.11.1] - 2026-12-02
+
+### Added
+
+- Added the `AGDnsProxyConfig.bindExecutor` property and the `AGDnsBindExecutor` protocol. An application can inject
+  an executor that binds listeners to ports below 1024 on macOS. Without an executor, the proxy still runs the
+  executable from `helperPath` with the `--bind` arguments. (AG-62989)
+
+### Changed
+
+- Updated NLC to 8.2.2.
 
 ## [2.11.0] - 2026-11-24
 
@@ -459,7 +465,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - API change: allow in-memory filters. See `ag::dnsfilter::FilterParams`.
 - Optimistic DNS caching. See `ag::DnsProxySettings::optimistic_cache`.
 
-[Unreleased]: https://github.com/AdguardTeam/DnsLibs/compare/v2.11.0...HEAD
+[Unreleased]: https://github.com/AdguardTeam/DnsLibs/compare/v2.11.1...HEAD
+[2.11.1]: https://github.com/AdguardTeam/DnsLibs/compare/v2.11.0...v2.11.1
 [2.11.0]: https://github.com/AdguardTeam/DnsLibs/compare/v2.10.2...v2.11.0
 [2.10.2]: https://github.com/AdguardTeam/DnsLibs/compare/v2.10.1...v2.10.2
 [2.10.1]: https://github.com/AdguardTeam/DnsLibs/compare/v2.10.0...v2.10.1
