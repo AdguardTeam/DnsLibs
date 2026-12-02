@@ -70,6 +70,24 @@ The script assembles the output in `<build_path>`:
 
 `<target_name>` is the framework name (`AGDnsProxy` by default).
 
+## Binding privileged ports
+
+On macOS, a listener on a port below 1024 requires root privileges. By default, `AGDnsProxy` runs the
+`adguard-tun-helper` executable from `AGDnsProxyConfig.helperPath` with the `--bind <address> <port> <proto>` arguments.
+The helper binds the socket and passes its descriptor to the proxy. The proxy receives the descriptor with `recvmsg`.
+
+An application can inject another executor to send the request through a privileged helper, for example over XPC.
+
+1. Implement the `AGDnsBindExecutor` protocol.
+2. Assign the implementation to `AGDnsProxyConfig.bindExecutor`.
+
+The executor gets the address, the port, and the listener protocol. It returns the descriptor of the bound socket in
+non-blocking mode, or `-1` with an error. The proxy uses the executor for ports below 1024 only. If `bindExecutor` is
+nil, the proxy uses `helperPath` as before.
+
+The executor is not encoded with `NSSecureCoding`. A process that receives `AGDnsProxyConfig` over XPC must set
+`bindExecutor` after it decodes the configuration.
+
 ## Building a single slice for Xcode
 
 `platform/mac/framework/build_framework_for_xcode.sh` is a thin wrapper around `build_dnsproxy_framework.sh` that

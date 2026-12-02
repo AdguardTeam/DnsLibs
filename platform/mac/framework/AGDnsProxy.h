@@ -483,6 +483,28 @@ typedef NS_ENUM(NSInteger, AGDnsOutboundProxyProtocol) {
 #endif // TARGET_OS_IPHONE
 
 /**
+ * An object that creates a socket bound to a specific address and port.
+ *
+ * The DNS proxy calls an executor to bind listeners to privileged ports, that is, ports below 1024. An executor can
+ * forward the request to a privileged helper process.
+ */
+@protocol AGDnsBindExecutor <NSObject>
+
+/**
+ * Creates a socket bound to a specific address and port.
+ *
+ * @param address The address to bind to.
+ * @param port The port to bind to. The port is below 1024.
+ * @param proto The listener protocol.
+ * @param error Pointer to a variable where the error is stored if the method fails.
+ * @return The descriptor of the bound socket, or `-1` on error. The caller takes ownership of the descriptor.
+ *         The socket must be in non-blocking mode.
+ */
+- (int)bindAddress:(NSString *)address port:(NSInteger)port proto:(AGDnsListenerProtocol)proto error:(NSError **)error;
+
+@end
+
+/**
  * @interface AGDnsProxyConfig
  * Represents settings for the DNS proxy.
  *
@@ -637,6 +659,15 @@ typedef NS_ENUM(NSInteger, AGDnsOutboundProxyProtocol) {
  * Path to adguard-tun-helper (macOS only)
  */
 @property(nonatomic) NSString *helperPath;
+/**
+ * Executor that binds listeners to privileged ports, that is, ports below 1024 (macOS only).
+ *
+ * If the executor is not set, the DNS proxy uses `helperPath` and runs the helper with the
+ * `--bind <address> <port> <proto>` arguments as before.
+ *
+ * The executor is not encoded and is not sent over XPC. An XPC server sets it after it decodes the configuration.
+ */
+@property(nonatomic, strong) id<AGDnsBindExecutor> bindExecutor;
 
 - (instancetype)initWithCoder:(NSCoder *)coder;
 

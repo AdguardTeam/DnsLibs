@@ -1011,6 +1011,207 @@ static ServerStamp convert_stamp(AGDnsStamp *stamp) {
 @implementation AGDnsProxyEvents
 @end
 
+#if !TARGET_OS_IPHONE
+
+typedef struct {
+    int ourFd;
+    int theirFd;
+} fd_pair_t;
+
+static fd_pair_t makeFdPairForTask() {
+    int pair[2] = {-1, -1};
+    int r = socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+    if (r == -1) {
+        goto error;
+    }
+    r = evutil_make_socket_closeonexec(pair[0]);
+    if (r == -1) {
+        goto error;
+    }
+    r = evutil_make_socket_closeonexec(pair[1]);
+    if (r == -1) {
+        goto error;
+    }
+    return (fd_pair_t) {pair[0], pair[1]};
+    error:
+    close(pair[0]);
+    close(pair[1]);
+    return (fd_pair_t) {-1, -1};
+}
+
+static NSString *getProtoString(AGDnsListenerProtocol proto) {
+    switch (proto) {
+        case AGLP_UDP:
+            return @"udp";
+            break;
+        case AGLP_TCP:
+            return @"tcp";
+            break;
+    }
+    return nil;
+}
+
+static int receiveFd(int ourFd, NSError **error) {
+    char buf[1]{};
+    char cmsgspace[CMSG_SPACE(sizeof(int))]{};
+    iovec vec{
+            .iov_base = buf,
+            .iov_len = sizeof(buf)};
+    msghdr msg{
+            .msg_iov = &vec,
+            .msg_iovlen = 1,
+            .msg_control = &cmsgspace,
+            .msg_controllen = CMSG_LEN(sizeof(int))};
+
+    int r = recvmsg(ourFd, &msg, 0);
+    if (r < 0) {
+        *error = [NSError errorWithDomain:AGDnsProxyErrorDomain
+                                     code:AGDPE_PROXY_INIT_ERROR
+                                 userInfo:@{NSLocalizedDescriptionKey:
+                                            [NSString stringWithFormat:@"Failed to receive fd: %s", strerror(errno)]}];
+        return -1;
+    }
+
+    for (cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+            return *(int *) CMSG_DATA(cmsg);
+        }
+    }
+
+    return -1;
+}
+
+/**
+ * The default executor. Runs `adguard-tun-helper --bind <address> <port> <proto>` and receives the descriptor of the
+ * bound socket over a socket pair.
+ */
+@interface AGDnsNSTaskBindExecutor : NSObject <AGDnsBindExecutor>
+
+@property(nonatomic, copy) NSString *helperPath;
+
+- (instancetype)initWithHelperPath:(NSString *)helperPath;
+
+@end
+
+@implementation AGDnsNSTaskBindExecutor
+
+- (instancetype)initWithHelperPath:(NSString *)helperPath {
+    self = [super init];
+    if (self) {
+        _helperPath = [helperPath copy];
+    }
+    return self;
+}
+
+- (int)bindAddress:(NSString *)address port:(NSInteger)port proto:(AGDnsListenerProtocol)proto error:(NSError **)error {
+    NSString *protoString = getProtoString(proto);
+    if (protoString == nil) {
+        if (error) {
+            *error = [NSError errorWithDomain:AGDnsProxyErrorDomain
+                                         code:AGDPE_PROXY_INIT_ERROR
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Bad listener protocol"}];
+        }
+        return -1;
+    }
+
+    fd_pair_t fdPair = makeFdPairForTask();
+    if (fdPair.ourFd == -1 || fdPair.theirFd == -1) {
+        if (error) {
+            *error = [NSError errorWithDomain:AGDnsProxyErrorDomain
+                                         code:AGDPE_PROXY_INIT_ERROR
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Failed to make an fd pair"}];
+        }
+        return -1;
+    }
+    evutil_make_socket_nonblocking(fdPair.ourFd);
+
+    // Setup task
+    auto *task = [[NSTask alloc] init];
+    task.launchPath = self.helperPath;
+    task.arguments = @[@"--bind", address, @(port).stringValue, protoString];
+    NSFileHandle *nullDevice = [NSFileHandle fileHandleWithNullDevice];
+    task.standardInput = nullDevice;
+    task.standardOutput = [[NSFileHandle alloc] initWithFileDescriptor:fdPair.theirFd closeOnDealloc:NO];
+    task.standardError = nullDevice;
+
+    // Start task
+    NSError *taskError;
+    dispatch_group_t taskGroup = [task launchWithGroupAndReturnError:&taskError];
+    close(fdPair.theirFd);
+    if (!taskGroup) {
+        NSString *description = taskError.localizedDescription;
+        if (error) {
+            *error = [NSError errorWithDomain:AGDnsProxyErrorDomain
+                                         code:AGDPE_PROXY_INIT_ERROR
+                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Error starting tun helper: %@", description]}];
+        }
+        close(fdPair.ourFd);
+        return -1;
+    }
+
+    // Read fd from helper
+    __block int receivedFd = -1;
+    __block NSError *receiveError = nil;
+    dispatch_source_t read = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fdPair.ourFd, 0, 0);
+    dispatch_source_set_event_handler(read, ^{
+        receivedFd = receiveFd(fdPair.ourFd, &receiveError);
+        dispatch_source_cancel(read);
+    });
+    dispatch_source_set_cancel_handler(read, ^{
+        close(fdPair.ourFd);
+    });
+    dispatch_resume(read);
+
+    // Close and wait for exit or timeout
+    if (0 != dispatch_group_wait(taskGroup, dispatch_time(DISPATCH_TIME_NOW, BINDFD_WAIT_MS * NSEC_PER_MSEC))) {
+        NSString *description = [NSString stringWithFormat: @"Failed to receive fd: helper timed out"];
+        if (error) {
+            *error = [NSError errorWithDomain:AGDnsProxyErrorDomain
+                                         code:AGDPE_PROXY_INIT_HELPER_ERROR
+                                     userInfo:@{NSLocalizedDescriptionKey: description}];
+        }
+        [task interrupt];
+        dispatch_source_cancel(read);
+        return -1;
+    }
+
+    switch (task.terminationStatus) {
+        case 0:
+            if (receivedFd != -1) {
+                return receivedFd;
+            }
+            if (error) {
+                *error = receiveError
+                         ? receiveError
+                         : [NSError errorWithDomain:AGDnsProxyErrorDomain
+                                               code:AGDPE_PROXY_INIT_ERROR
+                                           userInfo:@{NSLocalizedDescriptionKey: @"Failed to receive fd: control message not found"}];
+            }
+            break;
+        case ERR_BIND_IN_USE:
+            if (error) {
+                *error = [NSError errorWithDomain:AGDnsProxyErrorDomain
+                                             code:AGDPE_PROXY_INIT_HELPER_BIND_ERROR
+                                         userInfo:@{NSLocalizedDescriptionKey: @"Failed to receive fd: can't bind"}];
+            }
+            break;
+        default:
+            if (error) {
+                NSString *description = [NSString stringWithFormat: @"Failed to receive fd: helper return %d", task.terminationStatus];
+                *error = [NSError errorWithDomain:AGDnsProxyErrorDomain
+                                             code:AGDPE_PROXY_INIT_HELPER_ERROR
+                                         userInfo:@{NSLocalizedDescriptionKey: description}];
+            }
+            break;
+    }
+
+    return -1;
+}
+
+@end
+
+#endif // !TARGET_OS_IPHONE
+
 @implementation AGDnsProxy {
     DnsProxy proxy;
     std::optional<Logger> log;
@@ -1187,169 +1388,6 @@ static void append_search_domains(std::vector<std::string> &fallback_domains) {
     res_nclose(&resState);
 }
 
-#if !TARGET_OS_IPHONE
-
-typedef struct {
-    int ourFd;
-    int theirFd;
-} fd_pair_t;
-
-static fd_pair_t makeFdPairForTask() {
-    int pair[2] = {-1, -1};
-    int r = socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
-    if (r == -1) {
-        goto error;
-    }
-    r = evutil_make_socket_closeonexec(pair[0]);
-    if (r == -1) {
-        goto error;
-    }
-    r = evutil_make_socket_closeonexec(pair[1]);
-    if (r == -1) {
-        goto error;
-    }
-    return (fd_pair_t) {pair[0], pair[1]};
-    error:
-    close(pair[0]);
-    close(pair[1]);
-    return (fd_pair_t) {-1, -1};
-}
-
-static NSString *getProtoString(AGDnsListenerProtocol proto) {
-    switch (proto) {
-        case AGLP_UDP:
-            return @"udp";
-            break;
-        case AGLP_TCP:
-            return @"tcp";
-            break;
-    }
-    return nil;
-}
-
-static int receiveFd(int ourFd, NSError **error) {
-    char buf[1]{};
-    char cmsgspace[CMSG_SPACE(sizeof(int))]{};
-    iovec vec{
-            .iov_base = buf,
-            .iov_len = sizeof(buf)};
-    msghdr msg{
-            .msg_iov = &vec,
-            .msg_iovlen = 1,
-            .msg_control = &cmsgspace,
-            .msg_controllen = CMSG_LEN(sizeof(int))};
-
-    int r = recvmsg(ourFd, &msg, 0);
-    if (r < 0) {
-        *error = [NSError errorWithDomain:AGDnsProxyErrorDomain
-                                     code:AGDPE_PROXY_INIT_ERROR
-                                 userInfo:@{NSLocalizedDescriptionKey:
-                                            [NSString stringWithFormat:@"Failed to receive fd: %s", strerror(errno)]}];
-        return -1;
-    }
-
-    for (cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-            return *(int *) CMSG_DATA(cmsg);
-        }
-    }
-
-    return -1;
-}
-
-// Bind an fd using adguard-tun-helper
-static int bindFd(NSString *helperPath, NSString *address, NSNumber *port, AGDnsListenerProtocol proto, NSError **error) {
-    NSString *protoString = getProtoString(proto);
-    if (protoString == nil) {
-        *error = [NSError errorWithDomain:AGDnsProxyErrorDomain
-                                     code:AGDPE_PROXY_INIT_ERROR
-                                 userInfo:@{NSLocalizedDescriptionKey: @"Bad listener protocol"}];
-        return -1;
-    }
-
-    fd_pair_t fdPair = makeFdPairForTask();
-    if (fdPair.ourFd == -1 || fdPair.theirFd == -1) {
-        *error = [NSError errorWithDomain:AGDnsProxyErrorDomain
-                                     code:AGDPE_PROXY_INIT_ERROR
-                                 userInfo:@{NSLocalizedDescriptionKey: @"Failed to make an fd pair"}];
-        return -1;
-    }
-    evutil_make_socket_nonblocking(fdPair.ourFd);
-
-    // Setup task
-    auto *task = [[NSTask alloc] init];
-    task.launchPath = helperPath;
-    task.arguments = @[@"--bind", address, port.stringValue, protoString];
-    NSFileHandle *nullDevice = [NSFileHandle fileHandleWithNullDevice];
-    task.standardInput = nullDevice;
-    task.standardOutput = [[NSFileHandle alloc] initWithFileDescriptor:fdPair.theirFd closeOnDealloc:NO];
-    task.standardError = nullDevice;
-
-    // Start task
-    NSError *taskError;
-    dispatch_group_t taskGroup = [task launchWithGroupAndReturnError:&taskError];
-    close(fdPair.theirFd);
-    if (!taskGroup) {
-        NSString *description = taskError.localizedDescription;
-        *error = [NSError errorWithDomain:AGDnsProxyErrorDomain
-                                     code:AGDPE_PROXY_INIT_ERROR
-                                 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Error starting tun helper: %@", description]}];
-        close(fdPair.ourFd);
-        return -1;
-    }
-
-    // Read fd from helper
-    __block int receivedFd = -1;
-    __block NSError *receiveError = nil;
-    dispatch_source_t read = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fdPair.ourFd, 0, 0);
-    dispatch_source_set_event_handler(read, ^{
-        receivedFd = receiveFd(fdPair.ourFd, &receiveError);
-        dispatch_source_cancel(read);
-    });
-    dispatch_source_set_cancel_handler(read, ^{
-        close(fdPair.ourFd);
-    });
-    dispatch_resume(read);
-
-    // Close and wait for exit or timeout
-    if (0 != dispatch_group_wait(taskGroup, dispatch_time(DISPATCH_TIME_NOW, BINDFD_WAIT_MS * NSEC_PER_MSEC))) {
-        NSString *description = [NSString stringWithFormat: @"Failed to receive fd: helper timed out"];
-        *error = [NSError errorWithDomain:AGDnsProxyErrorDomain
-                                     code:AGDPE_PROXY_INIT_HELPER_ERROR
-                                 userInfo:@{NSLocalizedDescriptionKey: description}];
-        [task interrupt];
-        dispatch_source_cancel(read);
-        return -1;
-    }
-
-    switch (task.terminationStatus) {
-        case 0:
-            if (receivedFd != -1) {
-                return receivedFd;
-            }
-            *error = receiveError
-                     ? receiveError
-                     : [NSError errorWithDomain:AGDnsProxyErrorDomain
-                                           code:AGDPE_PROXY_INIT_ERROR
-                                       userInfo:@{NSLocalizedDescriptionKey: @"Failed to receive fd: control message not found"}];
-            break;
-        case ERR_BIND_IN_USE:
-            *error = [NSError errorWithDomain:AGDnsProxyErrorDomain
-                                         code:AGDPE_PROXY_INIT_HELPER_BIND_ERROR
-                                     userInfo:@{NSLocalizedDescriptionKey: @"Failed to receive fd: can't bind"}];
-            break;
-        default:
-            NSString *description = [NSString stringWithFormat: @"Failed to receive fd: helper return %d", task.terminationStatus];
-            *error = [NSError errorWithDomain:AGDnsProxyErrorDomain
-                                         code:AGDPE_PROXY_INIT_HELPER_ERROR
-                                     userInfo:@{NSLocalizedDescriptionKey: description}];
-            break;
-    }
-
-    return -1;
-}
-
-#endif // !TARGET_OS_IPHONE
 
 static ProxySettingsOverrides convertProxySettingsOverrides(const AGDnsProxySettingsOverrides *x) {
     ProxySettingsOverrides ret = {};
@@ -1516,20 +1554,29 @@ static DnsProxySettings convertConfig(AGDnsProxyConfig *config, const Logger &lo
         for (AGDnsListenerSettings *listener in config.listeners) {
             int listenerFd = -1;
 #if !TARGET_OS_IPHONE
-            if (config.helperPath && listener.port > 0 && listener.port < 1024) {
-                dbglog(*self->log, "Creating listener fd for proto={} address={} port={}",
-                       (listener.proto == AGLP_TCP) ? "tcp" : "udp",
-                       listener.address.UTF8String ? listener.address.UTF8String : "(null)",
-                       listener.port);
-                listenerFd = bindFd(config.helperPath, listener.address, @(listener.port), listener.proto, error);
-                if (listenerFd == -1) {
-                    NSString *description = [(NSError *) *error localizedDescription];
-                    dbglog(*self->log, "Error creating listener fd: {}", description.UTF8String ? description.UTF8String : "(null)");
-                    return nil;
+            if (listener.port > 0 && listener.port < 1024) {
+                id<AGDnsBindExecutor> executor = config.bindExecutor;
+                if (executor == nil && config.helperPath != nil) {
+                    executor = [[AGDnsNSTaskBindExecutor alloc] initWithHelperPath:config.helperPath];
                 }
-                closefds.emplace_back(nullptr, [listenerFd](void *p) {
-                    close(listenerFd);
-                }); // Close on return (listener does dup())
+                if (executor != nil) {
+                    dbglog(*self->log, "Creating listener fd for proto={} address={} port={}",
+                           (listener.proto == AGLP_TCP) ? "tcp" : "udp",
+                           listener.address.UTF8String ? listener.address.UTF8String : "(null)",
+                           listener.port);
+                    listenerFd = [executor bindAddress:listener.address
+                                                  port:listener.port
+                                                 proto:listener.proto
+                                                 error:error];
+                    if (listenerFd == -1) {
+                        NSString *description = error ? [(NSError *) *error localizedDescription] : @"unknown error";
+                        dbglog(*self->log, "Error creating listener fd: {}", description.UTF8String ? description.UTF8String : "(null)");
+                        return nil;
+                    }
+                    closefds.emplace_back(nullptr, [listenerFd](void *p) {
+                        close(listenerFd);
+                    }); // Close on return (listener does dup())
+                }
             }
 #endif
             dbglog(*self->log, "Adding listener (fd={}) for proto={} address={} port={}",
