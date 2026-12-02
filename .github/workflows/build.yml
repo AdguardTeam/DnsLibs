@@ -253,7 +253,7 @@ jobs:
       - ephemeral-linux
       - registry.int.agrd.dev/linux/corelibs-builder:@edge
       - ephemeral-limit-memory-12288
-      - ephemeral-limit-cpu-8
+      - ephemeral-limit-cpu-6
       - ephemeral-run-id-${{ github.run_id }}
       - ephemeral-job-key-${{ github.run_id }}-${{ github.job }}-${{ strategy.job-index || 0 }}
     container:
