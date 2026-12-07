@@ -273,9 +273,13 @@ jobs:
     needs:
       - tag
       - mirror-and-release
+    # announce-release.yml calls create-gh-issue.yml, which declares
+    # `issues: write` on its job; a caller that withholds it fails the whole
+    # workflow at startup.
     permissions:
       contents: read
       id-token: write
+      issues: write
     uses: AdGuardSoftwareLimited/native-libs-common/.github/workflows/announce-release.yml@master
     with:
       product: DnsLibs
