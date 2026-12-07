@@ -276,6 +276,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      issues: write
     uses: AdGuardSoftwareLimited/native-libs-common/.github/workflows/announce-release.yml@master
     with:
       product: DnsLibs
