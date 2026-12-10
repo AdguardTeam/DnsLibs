@@ -18,6 +18,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Updated the bundled Brotli to 1.2.1 to fix a memory-safety vulnerability.
+
 ## [2.11.1] - 2026-12-02
 
 ### Added
