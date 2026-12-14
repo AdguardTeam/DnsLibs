@@ -33,15 +33,15 @@ class DnsLibsConan(ConanFile):
 
     def requirements(self):
         self.requires("cxxopts/3.1.1", transitive_headers=True)
-        self.requires("libevent/2.1.11@adguard/oss", transitive_headers=True)
+        self.requires("libevent/2.1.13@adguard/oss", transitive_headers=True)
         self.requires("libsodium/1.0.18@adguard/oss", transitive_headers=True)
         self.requires("libuv/1.41.0@adguard/oss", transitive_headers=True)
         self.requires("klib/2021-04-06@adguard/oss", transitive_headers=True)
         self.requires("ldns/2021-03-29@adguard/oss", transitive_headers=True)
         self.requires("magic_enum/0.9.5", transitive_headers=True)
-        self.requires("native_libs_common/8.2.3@adguard/oss", transitive_headers=True)
+        self.requires("native_libs_common/8.2.4@adguard/oss", transitive_headers=True)
         self.requires("ngtcp2/1.22.1@adguard/oss", transitive_headers=True)
-        self.requires("pcre2/10.37@adguard/oss", transitive_headers=True)
+        self.requires("pcre2/10.49@adguard/oss", transitive_headers=True)
         self.requires("tldregistry/2022-12-26@adguard/oss", transitive_headers=True)
         if "mips" in str(self.settings.arch):
             self.requires("openssl/4.0.2@adguard/oss", transitive_headers=True, force=True)
