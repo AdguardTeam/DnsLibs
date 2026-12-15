@@ -673,6 +673,43 @@ TEST_F(DnsProxyTest, TestWrongSPKI) {
     ASSERT_EQ(ldns_pkt_get_rcode(response.get()), LDNS_RCODE_SERVFAIL);
 }
 
+// The application's certificate verification callback rejects the chain: the
+// upstream connection must fail (SERVFAIL), not be treated as verified. This is
+// the path a platform adapter takes when its callback fails, e.g. the Android
+// adapter on a Java exception.
+TEST_F(DnsProxyTest, CertificateVerificationCallbackRejects) {
+    using namespace std::chrono_literals;
+    ag::test::LoopbackTlsServer tls_server([](const ldns_pkt &req) -> ldns_pkt_ptr {
+        return canned_a_reply(req);
+    });
+    tls_server.start();
+
+    DnsProxySettings settings = make_dnsproxy_settings();
+    settings.upstreams = {{
+            .address = tls_server.address(),
+            .resolved_server_ips = {Ipv4Address{127, 0, 0, 1}},
+    }};
+    settings.upstream_timeout = 5000ms;
+    settings.ipv6_available = false;
+    settings.enable_servfail_on_upstreams_failure = true;
+
+    std::atomic_int calls = 0;
+    DnsProxyEvents events{.on_certificate_verification = [&calls](CertificateVerificationEvent) {
+        ++calls;
+        return std::optional<std::string>{"Rejected by test"};
+    }};
+
+    auto [ret, err] = m_proxy->init(settings, events);
+    ASSERT_TRUE(ret) << err->str();
+
+    ldns_pkt_ptr response;
+    ASSERT_NO_FATAL_FAILURE(
+            perform_request(*m_proxy, create_request("example.com", LDNS_RR_TYPE_A, LDNS_RD), response));
+    ASSERT_GT(calls.load(), 0);
+    ASSERT_EQ(ldns_pkt_ancount(response.get()), 0);
+    ASSERT_EQ(ldns_pkt_get_rcode(response.get()), LDNS_RCODE_SERVFAIL);
+}
+
 // Builds a local DoT DNS stamp (sdns://) encoding 127.0.0.1:<port> + the leaf
 // cert's TBS SHA-256. The upstream factory converts the stamp "hashes" into a
 // TbsCertSha256Digest pin, and verify_fingerprints() matches it against the
@@ -1025,6 +1062,54 @@ TEST(DnsProxyTestStatic, CnameFormatting) {
                                   "CNAME, e13678.dspb.akamaiedge.net.\n"
                                   "A, 2.21.198.229\n";
     ASSERT_EQ(answer, expected_answer);
+}
+
+// Builds a response with one HTTPS answer whose SvcParams rdata is `params`
+// verbatim, bypassing ldns's presentation-format validation (as a hostile
+// upstream's wire answer does).
+static ldns_pkt_ptr make_https_response_with_raw_params(const std::vector<uint8_t> &params) {
+    ldns_rr *rr = nullptr;
+    if (ldns_rr_new_frm_str(&rr, "example.com. 300 IN HTTPS 1 . alpn=h2", 0, nullptr, nullptr) != LDNS_STATUS_OK) {
+        return nullptr;
+    }
+    ldns_rdf *raw_params = ldns_rdf_new_frm_data(LDNS_RDF_TYPE_SVCPARAMS, params.size(), params.data());
+    ldns_rdf_deep_free(ldns_rr_set_rdf(rr, raw_params, 2));
+    ldns_pkt_ptr pkt{ldns_pkt_new()};
+    ldns_pkt_push_rr(pkt.get(), LDNS_SECTION_ANSWER, rr);
+    return pkt;
+}
+
+TEST(DnsProxyTestStatic, SvcbIpHintsWellFormed) {
+    // ipv4hint=192.0.2.1,192.0.2.2 ipv6hint=2001:db8::1
+    std::vector<uint8_t> params = {0x00, 0x04, 0x00, 0x08, 192, 0, 2, 1, 192, 0, 2, 2, 0x00, 0x06, 0x00, 0x10, 0x20,
+            0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    ldns_pkt_ptr pkt = make_https_response_with_raw_params(params);
+    ASSERT_NE(pkt, nullptr);
+    std::vector<std::string> hints = SvcbHttpsHelpers::get_ip_hints_from_response(pkt.get());
+    std::vector<std::string> expected = {"192.0.2.1", "192.0.2.2", "2001:db8::1"};
+    ASSERT_EQ(hints, expected);
+}
+
+// A hint value whose length is not a whole number of addresses must be skipped
+// instead of read `address size` bytes at a time past the end of the parameter.
+TEST(DnsProxyTestStatic, SvcbIpHintsMalformedLengthSkipped) {
+    // ipv4hint with 5 bytes, ipv6hint with 1 byte, then a well-formed ipv4hint=192.0.2.3
+    std::vector<uint8_t> params = {
+            0x00, 0x04, 0x00, 0x05, 1, 2, 3, 4, 5, 0x00, 0x06, 0x00, 0x01, 0xff, 0x00, 0x04, 0x00, 0x04, 192, 0, 2, 3};
+    ldns_pkt_ptr pkt = make_https_response_with_raw_params(params);
+    ASSERT_NE(pkt, nullptr);
+    std::vector<std::string> hints = SvcbHttpsHelpers::get_ip_hints_from_response(pkt.get());
+    std::vector<std::string> expected = {"192.0.2.3"};
+    ASSERT_EQ(hints, expected);
+}
+
+// A trailing 1-byte ipv6hint at the very end of the rdata: without the length
+// check the parser reads 15 bytes past the record (caught by ASan).
+TEST(DnsProxyTestStatic, SvcbIpHintsMalformedAtEndOfRdata) {
+    std::vector<uint8_t> params = {0x00, 0x06, 0x00, 0x01, 0xff};
+    ldns_pkt_ptr pkt = make_https_response_with_raw_params(params);
+    ASSERT_NE(pkt, nullptr);
+    ASSERT_TRUE(SvcbHttpsHelpers::get_ip_hints_from_response(pkt.get()).empty());
 }
 
 class DnsProxyCacheTest : public ::testing::Test {

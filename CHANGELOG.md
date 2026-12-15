@@ -18,6 +18,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Fixed the Android adapter accepting an upstream certificate when the verification callback threw a `java.lang.Error`
+  instead of rejecting it.
+- Fixed an out-of-bounds read when parsing malformed `ipv4hint`/`ipv6hint` parameters of HTTPS and SVCB records.
+- Masked the DoH upstream password in TLS session cache debug logs.
+
 ## [2.11.2] - 2026-12-14
 
 ### Changed

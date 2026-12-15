@@ -852,14 +852,19 @@ DnsProxyEvents AndroidDnsProxy::marshal_events(JNIEnv *env, jobject java_events)
         ScopedJniEnv scoped_env(vm, 16);
 
         auto java_event = marshal_certificate_verification_event(scoped_env.get(), event);
+        if (scoped_env->ExceptionCheck()) {
+            scoped_env->ExceptionClear();
+            return std::optional<std::string>{"Failed to marshal certificate verification event"};
+        }
         std::optional<std::string> result = std::nullopt;
 
         auto response = scoped_env->CallObjectMethod(
                 m_events.get(), m_events_interface_methods.on_certificate_verification, java_event.get());
 
+        // An empty result means "verified", so a failed callback must never fall through to it
         if (scoped_env->ExceptionCheck()) {
             scoped_env->ExceptionClear();
-            assert(false);
+            return std::optional<std::string>{"Certificate verification callback threw an exception"};
         }
 
         if (response) {

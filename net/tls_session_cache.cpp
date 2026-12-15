@@ -1,6 +1,7 @@
 #include <cassert>
 
 #include "common/utils.h"
+#include "dns/common/url_utils.h"
 #include "dns/net/tls_session_cache.h"
 
 namespace ag::dns {
@@ -21,11 +22,12 @@ int TlsSessionCache::save_session(SSL *ssl, SSL_SESSION *session) {
     std::scoped_lock l(m_mtx);
     auto &sessions = m_caches_by_url[cache->m_url]; // Create if not exists
     if (sessions.size() == MAX_SIZE_PER_URL) {
-        dbglog(m_log, "Session cache for {} is full at {} sessions, truncating", cache->m_url, sessions.size());
+        dbglog(m_log, "Session cache for {} is full at {} sessions, truncating", mask_password(cache->m_url),
+                sessions.size());
         sessions.pop_front();
     }
     sessions.emplace_back(session);
-    dbglog(m_log, "Session saved, {} sessions available for {}", sessions.size(), cache->m_url);
+    dbglog(m_log, "Session saved, {} sessions available for {}", sessions.size(), mask_password(cache->m_url));
     return 1; // Return 1 to take ownership of session
 }
 
@@ -33,13 +35,13 @@ SslSessionPtr TlsSessionCache::get_session() {
     std::scoped_lock l(m_mtx);
     auto it = m_caches_by_url.find(m_url);
     if (it == m_caches_by_url.end() || it->second.empty()) {
-        dbglog(m_log, "Session cache for {} is empty", m_url);
+        dbglog(m_log, "Session cache for {} is empty", mask_password(m_url));
         return nullptr;
     }
     auto &sessions = it->second;
     SslSessionPtr session = std::move(sessions.back());
     sessions.pop_back();
-    dbglog(m_log, "Returning cached session, {} sessions remaining for {}", sessions.size(), m_url);
+    dbglog(m_log, "Returning cached session, {} sessions remaining for {}", sessions.size(), mask_password(m_url));
     return session;
 }
 

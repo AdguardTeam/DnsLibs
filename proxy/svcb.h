@@ -289,6 +289,11 @@ private:
 
     static void parse_ip_addr_from_raw_data(std::vector<std::string> &result, const ProcessingContext &context) {
         auto addr_size = context.key == LDNS_SVCPARAM_KEY_IPV4HINT ? IPV4_ADDRESS_SIZE : IPV6_ADDRESS_SIZE;
+        // A hint value must be a non-empty whole number of addresses (RFC 9460, section 7.3).
+        // Skip a malformed one: reading `addr_size` bytes at a time would read past the parameter.
+        if (context.len == 0 || context.len % addr_size != 0) {
+            return;
+        }
         auto *data_start = context.param_start + sizeof(context.key) + sizeof(context.len);
         for (size_t i = 0; i < context.len; i += addr_size) {
             result.emplace_back(utils::addr_to_str({data_start + i, addr_size}));

@@ -378,7 +378,8 @@ public class DnsProxy implements Closeable {
                 log.debug("Certificate verification took {}ms", finishTime - startTime);
 
                 return null; // Success
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                // Catch `Error`s too: `null` means success, so nothing thrown here may escape as a pass
                 return e.toString(); // Failure
             }
         }
