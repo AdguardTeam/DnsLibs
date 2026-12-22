@@ -33,11 +33,14 @@ jobs:
 
   # 2. Export and upload the Conan recipes to Artifactory at the snapshot
   # version. Runs after the mirror so the `-g<rev>` commit the recipe checks out
-  # is already present in the public repository.
+  # is already present in the public repository. Snapshots go to the
+  # conan-artifactory-dev environment, distinct from the production releases
+  # published by publish-release.yml, so they can be published from any branch.
+  # The git-described version cannot collide with a released version.
   upload-conan-recipes:
     name: Upload conan recipes
     needs: mirror
-    environment: conan-artifactory
+    environment: conan-artifactory-dev
     runs-on: team-libs
     steps:
       - name: Checkout
