@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - `native_libs_common` is updated from `8.2.4` to `8.2.5`.
+- `native_libs_common` is updated from `8.2.6` to `8.2.7`. It fixes a crash when writing to `stdout` or `stderr` fails.
 
 ### Deprecated
 
