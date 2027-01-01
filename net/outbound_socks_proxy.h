@@ -20,9 +20,7 @@ public:
 
 private:
     struct Connection;
-    struct UdpAssociation;
     HashMap<uint32_t, std::unique_ptr<Connection>> m_connections;
-    std::unique_ptr<UdpAssociation> m_udp_association;
 
     void deinit_impl() override;
     [[nodiscard]] ProtocolsSet get_supported_protocols() const override;
@@ -40,12 +38,11 @@ private:
     static void on_close(void *arg, Error<SocketError> error);
 
     [[nodiscard]] Error<SocketError> connect_to_proxy(Connection *conn);
+    [[nodiscard]] Error<SocketError> connect_socket(Connection *conn, const SocketAddress &dst_addr);
     void close_connection(Connection *conn);
-    [[nodiscard]] bool is_udp_association_connection(uint32_t conn_id) const;
     void handle_connection_close(Connection *conn, Error<SocketError> error);
     void on_udp_association_established(Connection *assoc_conn, SocketAddress bound_addr);
     void terminate_udp_association(Connection *assoc_conn, Error<SocketError> error);
-    void terminate_udp_association_silently(Connection *assoc_conn, std::optional<uint32_t> initiated_conn_id);
     std::optional<Callbacks> get_connection_callbacks_locked(Connection *conn);
 
     [[nodiscard]] Error<SocketError> send_socks4_request(Connection *conn);

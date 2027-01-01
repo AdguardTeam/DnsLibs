@@ -140,6 +140,10 @@ struct SocksOProxy::Connection {
     ConnectionState state = CS_IDLE;
     SocketFactory::SocketPtr socket;
     Uint8Vector recv_buffer;
+    // Every UDP connection has a UDP association of its own, which lives as long as its TCP connection.
+    // The two connections refer to each other and are always removed together.
+    std::optional<uint32_t> assoc_conn_id; // in a UDP connection: the TCP connection of its association
+    std::optional<uint32_t> udp_conn_id;   // in the TCP connection of an association: the UDP connection
 
     Uint8View get_processable_chunk(Uint8View data, size_t expected_length) {
         if (data.size() >= expected_length && this->recv_buffer.empty()) {
@@ -156,11 +160,6 @@ struct SocksOProxy::Connection {
     }
 };
 
-struct SocksOProxy::UdpAssociation { // NOLINT(cppcoreguidelines-pro-type-member-init)
-    uint32_t conn_id;
-    SocketAddress bound_addr;
-};
-
 SocksOProxy::SocksOProxy(const OutboundProxySettings *settings, Parameters parameters)
         : OutboundProxy(__func__, settings, parameters) {
 }
@@ -168,29 +167,19 @@ SocksOProxy::SocksOProxy(const OutboundProxySettings *settings, Parameters param
 SocksOProxy::~SocksOProxy() = default;
 
 void SocksOProxy::deinit_impl() {
-    std::vector<uint32_t> udp_connections;
-    std::vector<uint32_t> tcp_connections;
-    udp_connections.reserve(m_connections.size());
-    tcp_connections.reserve(m_connections.size());
+    std::vector<uint32_t> connections;
+    connections.reserve(m_connections.size());
     for (auto &[conn_id, conn] : m_connections) {
-        if (conn->parameters.proto == utils::TP_UDP) {
-            udp_connections.push_back(conn_id);
-        } else {
-            tcp_connections.push_back(conn_id);
+        // TCP connections of UDP associations are closed along with their UDP connections
+        if (!conn->udp_conn_id.has_value()) {
+            connections.push_back(conn_id);
         }
     }
-    // We close UDP connections first, because flow of closing UDP connection here assumes that
-    // in pair of UDP connection and its UDP association TCP connection,
-    // UDP connection is destroyed first, then TCP connection.
-    for (uint32_t conn_id : udp_connections) {
-        this->SocksOProxy::close_connection_impl(conn_id);
-    }
-    for (uint32_t conn_id : tcp_connections) {
+    for (uint32_t conn_id : connections) {
         this->SocksOProxy::close_connection_impl(conn_id);
     }
 
     assert(m_connections.empty());
-    assert(m_udp_association == nullptr);
 }
 
 OutboundProxy::ProtocolsSet SocksOProxy::get_supported_protocols() const {
@@ -230,6 +219,12 @@ Error<SocketError> SocksOProxy::send(uint32_t conn_id, Uint8View data) {
         e = conn->socket->send(data);
         break;
     case utils::TP_UDP: {
+        if (conn->socket == nullptr) {
+            // Not an error: a datagram may be lost anyway, while an error could make the caller drop the connection
+            log_conn(this, conn_id, dbg, "Dropping packet ({} bytes) as UDP association is pending", data.size());
+            break;
+        }
+
         Socks5UdpHeader header;
         memset(&header, 0, sizeof(header));
 
@@ -422,7 +417,7 @@ void SocksOProxy::on_read(void *arg, Uint8View data) {
         self->on_socks5_connect_response(conn, data);
         break;
     case CS_CONNECTED:
-        if (self->is_udp_association_connection(conn->id)) {
+        if (conn->udp_conn_id.has_value()) {
             log_conn(self, conn->id, dbg, "Unexpected data ({} bytes) on UDP association connection", data.size());
             auto error = make_error(SocketError::AE_UNEXPECTED_DATA,
                     AG_FMT("Unexpected data ({} bytes) on UDP association connection", data.size()));
@@ -462,62 +457,32 @@ void SocksOProxy::on_close(void *arg, Error<SocketError> error) {
 Error<SocketError> SocksOProxy::connect_to_proxy(Connection *conn) {
     log_conn(this, conn->id, trace, "...");
 
-    utils::TransportProtocol proto = conn->parameters.proto;
-    SocketAddress dst_addr;
-    if (proto == utils::TP_UDP) {
+    if (conn->parameters.proto == utils::TP_UDP) {
         assert(m_settings->protocol == OutboundProxyProtocol::SOCKS5_UDP);
 
-        bool need_to_start_assoc = m_udp_association == nullptr;
-        if (!need_to_start_assoc) {
-            if (auto assoc_conn_it = m_connections.find(m_udp_association->conn_id);
-                    assoc_conn_it == m_connections.end()) {
-                log_conn(this, m_udp_association->conn_id, dbg,
-                        "UDP association exists but related connection not found");
-                assert(0);
-                need_to_start_assoc = true;
-            } else if (assoc_conn_it->second->state != CS_CONNECTED) {
-                log_conn(this, conn->id, trace, "Postpone until UDP association completion");
-                conn->state = CS_CONNECTING_SOCKET;
-                return {};
-            }
-        }
+        ConnectParameters parameters = {
+                .loop = conn->parameters.loop,
+                .proto = utils::TP_TCP,
+                // All zeros, as it is not known which address the datagrams will come from (RFC 1928, section 6)
+                .peer = SocketAddress(m_resolved_proxy_address->is_ipv4() ? "0.0.0.0" : "::", 0),
+                .timeout = conn->parameters.timeout,
+        };
+        auto assoc_conn = std::make_unique<Connection>(Connection{this, get_next_connection_id(), parameters});
+        log_conn(this, conn->id, dbg, "Starting UDP association, connection id={}", assoc_conn->id);
 
-        if (need_to_start_assoc) {
-            assert(std::none_of(m_connections.begin(), m_connections.end(),
-                    [loop = conn->parameters.loop, excluding_id = conn->id](const auto &i) {
-                        return excluding_id != i.first && i.second->parameters.loop == loop
-                                && i.second->parameters.proto == utils::TP_UDP;
-                    }));
-
-            m_udp_association = std::make_unique<UdpAssociation>();
-            m_udp_association->conn_id = get_next_connection_id();
-            log_conn(this, m_udp_association->conn_id, dbg, "Starting UDP association");
-
-            auto &udp_association_conn = m_connections[m_udp_association->conn_id];
-            udp_association_conn = std::make_unique<Connection>(Connection{
-                    this,
-                    m_udp_association->conn_id,
-                    {
-                            conn->parameters.loop,
-                            utils::TP_TCP,
-                            m_resolved_proxy_address.value(),
-                            conn->parameters.callbacks,
-                            conn->parameters.timeout,
-                    },
-            });
-            proto = utils::TP_TCP;
-            conn = udp_association_conn.get();
-            dst_addr = m_resolved_proxy_address.value();
-        } else {
-            dst_addr = m_udp_association->bound_addr;
-        }
-    } else {
-        dst_addr = m_resolved_proxy_address.value();
+        assoc_conn->udp_conn_id = conn->id;
+        conn->assoc_conn_id = assoc_conn->id;
+        conn = assoc_conn.get();
+        m_connections.emplace(conn->id, std::move(assoc_conn));
     }
 
+    return this->connect_socket(conn, m_resolved_proxy_address.value());
+}
+
+Error<SocketError> SocksOProxy::connect_socket(Connection *conn, const SocketAddress &dst_addr) {
     assert(dst_addr.valid());
 
-    conn->socket = m_parameters.make_socket.func(m_parameters.make_socket.arg, proto, std::nullopt);
+    conn->socket = m_parameters.make_socket.func(m_parameters.make_socket.arg, conn->parameters.proto, std::nullopt);
     if (auto e = conn->socket->connect(
                 {conn->parameters.loop, dst_addr, {on_connected, on_read, on_close, conn}, conn->parameters.timeout})) {
         log_conn(this, conn->id, dbg, "Failed to start socket connection");
@@ -530,43 +495,12 @@ Error<SocketError> SocksOProxy::connect_to_proxy(Connection *conn) {
 }
 
 void SocksOProxy::close_connection(Connection *conn) {
-    uint32_t conn_id = conn->id;
-    EventLoop *loop = conn->parameters.loop;
-    utils::TransportProtocol proto = conn->parameters.proto;
-    if (proto != utils::TP_UDP) {
-        return;
-    }
-
-    bool some_other_udp_connections_left =
-            std::any_of(m_connections.begin(), m_connections.end(), [conn_id, loop](const auto &i) {
-                return conn_id != i.first && i.second->parameters.loop == loop
-                        && i.second->parameters.proto == utils::TP_UDP;
-            });
-    if (some_other_udp_connections_left || m_connections.empty()) {
-        return;
-    }
-
-    if (m_udp_association == nullptr) {
-        log_conn(this, conn_id, dbg, "UDP association is not started");
-        assert(0);
-        return;
-    }
-
-    auto assoc_conn_it = m_connections.find(m_udp_association->conn_id);
-    if (assoc_conn_it == m_connections.end()) {
-        log_conn(this, conn_id, dbg, "TCP connection of UDP association is not found");
-        assert(0);
-        return;
-    }
-
     // A TCP connection of the UDP association can't be left hanging
     // because it can outlive the event loop which will cause a use-after-free
     // while destructing the connections table
-    this->terminate_udp_association_silently(assoc_conn_it->second.get(), conn_id);
-}
-
-bool SocksOProxy::is_udp_association_connection(uint32_t conn_id) const {
-    return m_udp_association != nullptr && m_udp_association->conn_id == conn_id;
+    if (conn->assoc_conn_id.has_value()) {
+        m_connections.erase(conn->assoc_conn_id.value());
+    }
 }
 
 void SocksOProxy::handle_connection_close(Connection *conn, Error<SocketError> error) {
@@ -584,7 +518,7 @@ void SocksOProxy::handle_connection_close(Connection *conn, Error<SocketError> e
         callbacks->on_proxy_connection_failed(callbacks->arg, error);
     }
 
-    if (this->is_udp_association_connection(conn->id)) {
+    if (conn->udp_conn_id.has_value()) {
         if (conn->state != CS_CONNECTED || !error || error->value() != SocketError::AE_TIMED_OUT) {
             this->terminate_udp_association(conn, std::move(error));
         }
@@ -601,30 +535,11 @@ void SocksOProxy::handle_connection_close(Connection *conn, Error<SocketError> e
 void SocksOProxy::on_udp_association_established(Connection *assoc_conn, SocketAddress bound_addr) {
     log_conn(this, assoc_conn->id, trace, "...");
 
-    std::vector<Connection *> udp_connections;
-
-    if (m_udp_association != nullptr) {
-        m_udp_association->bound_addr = bound_addr;
-    } else {
-        log_conn(this, assoc_conn->id, dbg, "UDP association is not active");
-        auto error = make_error(SocketError::AE_UDP_ASSOCIATION_NOT_FOUND);
-        this->terminate_udp_association(assoc_conn, error);
-        return;
-    }
-
-    for (const auto &[_, conn] : m_connections) {
-        if (assoc_conn->parameters.loop == conn->parameters.loop && conn->parameters.proto == utils::TP_UDP) {
-            udp_connections.emplace_back(conn.get());
-        }
-    }
-
-    for (Connection *conn : udp_connections) {
-        auto e = this->connect_to_proxy(conn);
-        if (e) {
-            if (std::optional<Callbacks> cbx = this->get_connection_callbacks_locked(conn);
-                    cbx.has_value() && cbx->on_close != nullptr) {
-                cbx->on_close(cbx->arg, std::move(e));
-            }
+    Connection *conn = m_connections.find(assoc_conn->udp_conn_id.value())->second.get();
+    if (auto e = this->connect_socket(conn, bound_addr)) {
+        if (std::optional<Callbacks> cbx = this->get_connection_callbacks_locked(conn);
+                cbx.has_value() && cbx->on_close != nullptr) {
+            cbx->on_close(cbx->arg, std::move(e));
         }
     }
 }
@@ -632,42 +547,19 @@ void SocksOProxy::on_udp_association_established(Connection *assoc_conn, SocketA
 void SocksOProxy::terminate_udp_association(Connection *assoc_conn, Error<SocketError> error) {
     log_conn(this, assoc_conn->id, trace, "...");
 
-    std::vector<Callbacks> udp_connections_callbacks;
-    for (auto i = m_connections.begin(); i != m_connections.end();) {
-        auto &conn = i->second;
-        if (assoc_conn->parameters.loop == conn->parameters.loop && conn->parameters.proto == utils::TP_UDP) {
-            udp_connections_callbacks.emplace_back(conn->parameters.callbacks);
-            i = m_connections.erase(i);
-        } else {
-            ++i;
-        }
-    }
+    auto node = m_connections.extract(assoc_conn->udp_conn_id.value());
+    Connection *conn = node.mapped().get();
+    this->close_connection(conn); // destroys `assoc_conn`
 
-    this->terminate_udp_association_silently(assoc_conn, std::nullopt);
-
-    for (auto &cbx : udp_connections_callbacks) {
-        if (cbx.on_close != nullptr) {
-            cbx.on_close(cbx.arg, make_error(SocketError::AE_UDP_ASSOCIATION_TERMINATED, error));
-        }
-    }
-}
-
-void SocksOProxy::terminate_udp_association_silently(
-        Connection *assoc_conn, std::optional<uint32_t> initiated_conn_id) {
-    assert(std::none_of(m_connections.begin(), m_connections.end(),
-            [initiated_conn_id, loop = assoc_conn->parameters.loop](const auto &i) {
-                return initiated_conn_id != i.first && i.second->parameters.loop == loop
-                        && i.second->parameters.proto == utils::TP_UDP;
-            }));
-
-    if (m_udp_association != nullptr) {
-        m_connections.erase(m_udp_association->conn_id);
-        m_udp_association.reset();
+    if (Callbacks cbx = conn->parameters.callbacks; cbx.on_close != nullptr) {
+        cbx.on_close(cbx.arg, make_error(SocketError::AE_UDP_ASSOCIATION_TERMINATED, error));
     }
 }
 
 std::optional<SocksOProxy::Callbacks> SocksOProxy::get_connection_callbacks_locked(Connection *conn) {
-    return m_connections.contains(conn->id) ? std::make_optional(conn->parameters.callbacks) : std::nullopt;
+    // Events of an association are reported to the owner of its UDP connection
+    auto it = m_connections.find(conn->udp_conn_id.value_or(conn->id));
+    return it != m_connections.end() ? std::make_optional(it->second->parameters.callbacks) : std::nullopt;
 }
 
 #define SEND_S(conn_, data_)                                                                                           \
@@ -860,7 +752,7 @@ Error<SocketError> SocksOProxy::send_socks5_connect_request(Connection *conn) {
     log_conn(this, conn->id, trace, "...");
 
     Socks5ConnectRequest request = {};
-    request.cmd = this->is_udp_association_connection(conn->id) ? S5CMD_UDP_ASSOCIATE : S5CMD_CONNECT;
+    request.cmd = conn->udp_conn_id.has_value() ? S5CMD_UDP_ASSOCIATE : S5CMD_CONNECT;
 
     std::string name_storage;
     SocketAddress unmapped;
@@ -952,7 +844,7 @@ void SocksOProxy::on_socks5_connect_response(Connection *conn, Uint8View data) {
     seek.remove_prefix(full_length);
 
     conn->state = CS_CONNECTED;
-    if (this->is_udp_association_connection(conn->id)) {
+    if (conn->udp_conn_id.has_value()) {
         if (!seek.empty()) {
             log_conn(this, conn->id, dbg, "Reply too long: {} bytes", seek.size());
             this->handle_connection_close(conn, make_error(SocketError::AE_BAD_PROXY_REPLY));
