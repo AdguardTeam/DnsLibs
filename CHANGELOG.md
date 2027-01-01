@@ -19,6 +19,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed the SOCKS5 UDP ASSOCIATE request announcing the address of the proxy itself. It now announces an all-zero address
+  and port, so proxies that accept datagrams only from the announced address no longer drop all of them.
+  (AdguardTeam/DnsLibs#288)
+- Fixed all UDP connections through a SOCKS5 proxy sharing one UDP association. Each connection now has its own, so
+  proxies that accept a single source port per association no longer drop datagrams. (AdguardTeam/DnsLibs#288)
+
 ### Security
 
 - Fixed the Android adapter accepting an upstream certificate when the verification callback threw a `java.lang.Error`

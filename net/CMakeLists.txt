@@ -60,3 +60,4 @@ link_libraries(dnslibs_net)
 set(TEST_DIR ${CMAKE_CURRENT_SOURCE_DIR}/test)
 
 add_unit_test(test_tcp_stream ${TEST_DIR} . TRUE FALSE)
+add_unit_test(outbound_socks_proxy_test ${TEST_DIR} ${DNSLIBS_DIR}/common/test_helpers TRUE TRUE)
